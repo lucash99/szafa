@@ -2,7 +2,6 @@
 import { rgbToHex, rgbToLab, nearestNamed, deltaE } from './colors.js';
 
 const MAX_SIDE = 900;
-const BG_REMOVAL_URL = 'https://cdn.jsdelivr.net/npm/@imgly/background-removal@1.7.0/+esm';
 
 export async function fileToCanvas(file, max = MAX_SIDE) {
   const bmp = await createImageBitmap(file, { imageOrientation: 'from-image' });
@@ -28,27 +27,132 @@ export async function blobToCanvas(blob) {
   return c;
 }
 
-let bgLib;
-// Jakość wycinania: 'fast' = mały, skompresowany model (ok. 44 MB),
-// 'good' = ten sam model w pełnej precyzji fp16 (ok. 88 MB),
-// 'best' = pełny model fp32 (ok. 176 MB, najwolniejszy).
+// Usuwanie tła: model RMBG-1.4 (BRIA AI) przez transformers.js, w całości w przeglądarce.
+// Lepiej od ISNet radzi sobie z jasnymi ubraniami na jasnym tle i z nadrukami.
+// Licencja modelu: CC BY-NC 4.0 (do użytku prywatnego wystarcza).
+const TRANSFORMERS_URL = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.7.5';
+const BG_MODEL_ID = 'briaai/RMBG-1.4';
 export const BG_MODELS = {
-  fast: { model: 'isnet_quint8', label: 'Szybko', size: '44 MB' },
-  good: { model: 'isnet_fp16', label: 'Dokładnie', size: '88 MB' },
-  best: { model: 'isnet', label: 'Najdokładniej', size: '176 MB' },
+  fast: { dtype: 'q8', label: 'Szybko', size: '44 MB' },
+  good: { dtype: 'fp16', label: 'Dokładnie', size: '88 MB' },
+  best: { dtype: 'fp32', label: 'Najdokładniej', size: '176 MB' },
 };
 
+let T;
+const pipes = {};
+async function bgPipe(quality, onProgress) {
+  if (!T) T = await import(TRANSFORMERS_URL);
+  if (!pipes[quality]) {
+    pipes[quality] = T.pipeline('background-removal', BG_MODEL_ID, {
+      dtype: BG_MODELS[quality].dtype,
+      progress_callback: (p) => {
+        if (onProgress && p.status === 'progress' && p.file?.endsWith('.onnx')) onProgress('Pobieram model (tylko za pierwszym razem)…', (p.progress || 0) / 100);
+      },
+    }).catch((e) => { delete pipes[quality]; throw e; });
+  }
+  return pipes[quality];
+}
+
 export async function removeBackground(canvas, onProgress, quality = 'good') {
-  if (!bgLib) bgLib = await import(BG_REMOVAL_URL);
-  const input = await canvasToBlob(canvas, 'image/png');
-  const out = await bgLib.removeBackground(input, {
-    model: (BG_MODELS[quality] || BG_MODELS.good).model,
-    output: { format: 'image/png' },
-    progress: (key, current, total) => {
-      if (onProgress && total) onProgress(key.startsWith('fetch') ? 'Pobieram model (tylko za pierwszym razem)…' : 'Usuwam tło…', current / total);
-    },
-  });
-  return trimTransparent(cleanAlpha(await blobToCanvas(out)));
+  if (!BG_MODELS[quality]) quality = 'good';
+  const seg = await bgPipe(quality, onProgress);
+  onProgress?.('Usuwam tło…');
+  const [out] = await seg(T.RawImage.fromCanvas(canvas));
+  // wynik: RGBA w rozmiarze wejścia; przenosimy na zwykły canvas
+  const c = document.createElement('canvas');
+  c.width = out.width; c.height = out.height;
+  c.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(out.rgba().data), out.width, out.height), 0, 0);
+  return trimTransparent(cleanAlpha(cutBorderBackground(c, canvas)));
+}
+
+// Model czasem bierze za ubranie kawałek tła, który z ubraniem i brzegiem zdjęcia tworzy
+// zamkniętą „zatoczkę” (np. stół między rękawem a krawędzią kadru). Uczymy się kolorów tła
+// z pasa tuż wokół ubrania i usuwamy obszary w tych kolorach, które dotykają brzegu zdjęcia.
+function cutBorderBackground(cut, source, { cell = 8, maxDist = 14, maxShare = 0.25 } = {}) {
+  const w = cut.width, h = cut.height;
+  if (source.width !== w || source.height !== h) return cut;
+  const cctx = cut.getContext('2d');
+  const img = cctx.getImageData(0, 0, w, h);
+  const A = img.data;
+  const rgb = source.getContext('2d').getImageData(0, 0, w, h).data;
+  // 1) siatka komórek: średnia przezroczystość
+  const gw = Math.ceil(w / cell), gh = Math.ceil(h / cell);
+  const sum = new Float32Array(gw * gh), cnt = new Float32Array(gw * gh);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const g = ((y / cell) | 0) * gw + ((x / cell) | 0);
+    sum[g] += A[(y * w + x) * 4 + 3]; cnt[g]++;
+  }
+  const mean = (g) => sum[g] / cnt[g];
+  // 2) próbki tła z komórek przezroczystych sąsiadujących z ubraniem
+  const samples = [];
+  for (let gy = 0; gy < gh; gy++) for (let gx = 0; gx < gw; gx++) {
+    const g = gy * gw + gx;
+    if (mean(g) > 10) continue;
+    let near = false;
+    for (let dy = -1; dy <= 1 && !near; dy++) for (let dx = -1; dx <= 1; dx++) {
+      const x = gx + dx, y = gy + dy;
+      if (x >= 0 && y >= 0 && x < gw && y < gh && mean(y * gw + x) > 128) { near = true; break; }
+    }
+    if (!near) continue;
+    for (let y = gy * cell; y < Math.min(h, gy * cell + cell); y += 2) for (let x = gx * cell; x < Math.min(w, gx * cell + cell); x += 2) {
+      const i = (y * w + x) * 4;
+      if (!A[i + 3]) samples.push(rgbToLab([rgb[i], rgb[i + 1], rgb[i + 2]]));
+    }
+  }
+  if (samples.length < 200) return cut;
+  const step = Math.max(1, Math.floor(samples.length / 4000));
+  const centers = kmeans(samples.filter((_, i) => i % step === 0), 6);
+  // 3) piksele ubrania w kolorze tła, połączone z brzegiem zdjęcia
+  const n = w * h;
+  const cand = new Uint8Array(n);
+  let opaque = 0;
+  for (let p = 0; p < n; p++) {
+    const i = p * 4;
+    if (!A[i + 3]) continue;
+    opaque++;
+    const lab = rgbToLab([rgb[i], rgb[i + 1], rgb[i + 2]]);
+    for (const c of centers) if (dist(c, lab) < maxDist * maxDist) { cand[p] = 1; break; }
+  }
+  const remove = new Uint8Array(n);
+  const stack = [];
+  let removed = 0;
+  const take = (p) => { remove[p] = 1; stack.push(p); removed++; };
+  for (let x = 0; x < w; x++) { if (cand[x]) take(x); const q = (h - 1) * w + x; if (cand[q] && !remove[q]) take(q); }
+  for (let y = 1; y < h - 1; y++) { const a = y * w, b = y * w + w - 1; if (cand[a] && !remove[a]) take(a); if (cand[b] && !remove[b]) take(b); }
+  while (stack.length) {
+    const p = stack.pop();
+    const x = p % w;
+    for (const q of [x > 0 ? p - 1 : -1, x < w - 1 ? p + 1 : -1, p >= w ? p - w : -1, p < n - w ? p + w : -1]) {
+      if (q >= 0 && cand[q] && !remove[q]) take(q);
+    }
+  }
+  // bezpiecznik: ubranie w kolorze tła (np. brązowy sweter na brązowym stole) zostaje nietknięte
+  if (!removed || removed > opaque * maxShare) return cut;
+  for (let p = 0; p < n; p++) if (remove[p]) A[p * 4 + 3] = 0;
+  cctx.putImageData(img, 0, 0);
+  return cut;
+}
+
+function kmeans(pts, k, iters = 8) {
+  const centers = [pts[Math.floor(pts.length / 2)].slice()];
+  while (centers.length < k) {
+    let best = null, bestD = -1;
+    for (let i = 0; i < pts.length; i += 3) {
+      const d = Math.min(...centers.map((c) => dist(c, pts[i])));
+      if (d > bestD) { bestD = d; best = pts[i]; }
+    }
+    centers.push(best.slice());
+  }
+  for (let it = 0; it < iters; it++) {
+    const sums = centers.map(() => [0, 0, 0, 0]);
+    for (const p of pts) {
+      let bi = 0, bd = Infinity;
+      for (let c = 0; c < k; c++) { const d = dist(centers[c], p); if (d < bd) { bd = d; bi = c; } }
+      const s = sums[bi]; s[0] += p[0]; s[1] += p[1]; s[2] += p[2]; s[3]++;
+    }
+    sums.forEach((s, c) => { if (s[3]) centers[c] = [s[0] / s[3], s[1] / s[3], s[2] / s[3]]; });
+  }
+  return centers;
 }
 
 // Sprząta maskę: zeruje prawie przezroczyste piksele i usuwa małe „wysepki”
