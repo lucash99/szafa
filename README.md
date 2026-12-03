@@ -39,10 +39,10 @@ Po zmianie plików podbij `VERSION` w `sw.js`, żeby telefon pobrał nową wersj
 - `js/app.js`: widoki i interakcje
 - `js/outfit.js`: generator stylizacji (reguły i punktacja)
 - `js/colors.js`: kolory, harmonia, 12 typów kolorystycznych i test
-- `js/image.js`: zmniejszanie zdjęć, usuwanie tła (@imgly/background-removal), wykrywanie kolorów
+- `js/image.js`: zmniejszanie zdjęć, usuwanie tła (model RMBG-1.4 przez transformers.js), wykrywanie kolorów
 - `js/weather.js`: prognoza Open-Meteo
 - `js/ai.js`: opcjonalne tagowanie przez Claude
 - `js/db.js`: zapis w IndexedDB
 - `sw.js`, `manifest.webmanifest`: tryb offline i instalacja
 
-Uwaga licencyjna: biblioteka do usuwania tła (@imgly/background-removal) jest na licencji AGPL. Do prywatnego użytku to bez znaczenia, ale gdybyś chciał(a) udostępniać aplikację innym jako usługę, trzeba to przemyśleć.
+Uwaga licencyjna: model do usuwania tła (RMBG-1.4 od BRIA AI) jest na licencji CC BY-NC 4.0, czyli tylko do użytku niekomercyjnego. Do prywatnej szafy to wystarcza, ale gdybyś chciał(a) na aplikacji zarabiać, trzeba wykupić licencję albo zmienić model.
