@@ -227,6 +227,7 @@ p { margin: 0 0 8px; }
 /* formularz */
 .item-form .form-photo { background: var(--tile); border-radius: 16px; padding: 14px; margin-bottom: 14px; display: flex; justify-content: center; }
 .item-form .form-photo img { max-height: 240px; object-fit: contain; }
+.item-form .photo-tools { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; margin: -4px 0 14px; }
 .field { display: block; margin-bottom: 14px; }
 .field > span { display: block; font-size: 13px; font-weight: 600; margin-bottom: 6px; }
 .field input:not([type=radio]):not([type=checkbox]), .field select { width: 100%; border: 0; background: var(--bg); border-radius: 12px; padding: 11px 12px; outline: none; }
