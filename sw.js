@@ -1,5 +1,5 @@
 // Service worker: aplikacja działa offline. Zmień VERSION po aktualizacji plików.
-const VERSION = 'szafa-v1';
+const VERSION = 'szafa-v2';
 const SHELL = [
   './', 'index.html', 'css/app.css', 'manifest.webmanifest', 'icons/icon.svg', 'icons/icon-192.png',
   'js/app.js', 'js/db.js', 'js/colors.js', 'js/catalog.js', 'js/image.js', 'js/weather.js', 'js/outfit.js', 'js/ai.js',
