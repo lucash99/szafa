@@ -7,7 +7,7 @@ import * as IMG from './image.js';
 import { tagWithClaude, testKey } from './ai.js';
 
 // ---------------------------------------------------------------- stan
-const DEFAULT_SETTINGS = { removeBg: true, tempOffset: 0, location: null, colorType: null, apiKey: '', lastOccasion: 'casual' };
+const DEFAULT_SETTINGS = { removeBg: true, bgQuality: 'good', tempOffset: 0, location: null, colorType: null, apiKey: '', lastOccasion: 'casual' };
 const S = {
   items: [], outfits: [], settings: { ...DEFAULT_SETTINGS }, view: 'today',
   forecast: null, forecastErr: null,
@@ -409,7 +409,9 @@ function viewMe() {
 
   html += `<div class="card"><h3>Zdjęcia</h3>
     <label class="switch"><input type="checkbox" ${st.removeBg !== false ? 'checked' : ''} data-change="remove-bg"><span></span>Usuwaj tło automatycznie</label>
-    <p class="muted small">Działa w telefonie, bez wysyłania zdjęć. Za pierwszym razem pobiera model (ok. 40 MB), potem działa z pamięci.</p></div>`;
+    ${st.removeBg !== false ? `<div class="field"><span>Jakość wycinania</span><div class="seg">${Object.entries(IMG.BG_MODELS).map(([k, m]) =>
+      `<label><input type="radio" name="bg-quality" value="${k}" ${(st.bgQuality || 'good') === k ? 'checked' : ''} data-change="bg-quality"><b>${m.label}</b></label>`).join('')}</div></div>
+    <p class="muted small">Działa w telefonie, bez wysyłania zdjęć. Za pierwszym razem pobiera model (${IMG.BG_MODELS[st.bgQuality || 'good'].size}), potem działa z pamięci. Dokładniejszy model lepiej łapie krawędzie i jasne ubrania, ale jedno zdjęcie trwa dłużej.</p>` : ''}</div>`;
 
   html += `<div class="card"><h3>Rozpoznawanie przez AI <span class="tag">opcjonalne</span></h3>
     <p class="muted small">Z kluczem API Anthropic aplikacja sama uzupełni kategorię, typ, kolory, sezony, okazje i tagi. Płacisz tylko za użycie (ułamek grosza do kilku groszy za zdjęcie). Klucz zostaje na tym urządzeniu i trafia wyłącznie do api.anthropic.com.</p>
@@ -448,12 +450,13 @@ function toast(msg) {
 
 // ---------------------------------------------------------------- dodawanie ubrań
 async function processFile(file, onStatus) {
-  let canvas = await IMG.fileToCanvas(file);
+  const source = await IMG.fileToCanvas(file);
+  let canvas = source;
   let bgRemoved = false;
   if (S.settings.removeBg !== false) {
     try {
       onStatus('Usuwam tło…');
-      canvas = await IMG.removeBackground(canvas, (msg, p) => onStatus(msg, p));
+      canvas = await IMG.removeBackground(source, (msg, p) => onStatus(msg, p), S.settings.bgQuality);
       bgRemoved = true;
     } catch (e) {
       console.warn('Usuwanie tła nie powiodło się', e);
@@ -476,6 +479,8 @@ async function processFile(file, onStatus) {
     }
   }
   draft.photo = bgRemoved ? await IMG.canvasToBlob(canvas, 'image/webp', 0.9) : await IMG.canvasToBlob(canvas, 'image/jpeg', 0.85);
+  // oryginał zostaje, żeby można było wyciąć tło jeszcze raz albo wrócić do pełnego zdjęcia
+  draft.original = bgRemoved ? await IMG.canvasToBlob(source, 'image/jpeg', 0.85) : null;
   if (!draft.name) { draft.name = defaultName(draft); draft.autoName = draft.name; }
   return draft;
 }
@@ -572,6 +577,7 @@ function formHtml() {
   const photo = d.photo ? `<img src="${FORM.previewUrl || (FORM.previewUrl = URL.createObjectURL(d.photo))}" alt="">` : '';
   return `<form id="item-form" class="item-form" onsubmit="return false">
     <div class="form-photo">${photo}</div>
+    ${photoTools(d)}
     ${d.aiError ? `<p class="warn-note">AI nie zadziałało (${esc(d.aiError)}). Uzupełnij ręcznie.</p>` : ''}
     ${info}
     <label class="field"><span>Nazwa</span><input name="name" value="${esc(d.name)}" placeholder="np. Granatowy sweter"></label>
@@ -610,6 +616,44 @@ function formHtml() {
       <button type="button" class="btn primary" data-act="save-item">Zapisz</button>
     </div>
   </form>`;
+}
+
+// Wycięte zdjęcia są w PNG/WebP, oryginały w JPEG.
+const isCutout = (d) => !!d.photo && d.photo.type !== 'image/jpeg';
+
+function photoTools(d) {
+  const src = d.original || (isCutout(d) ? null : d.photo);
+  if (!src) return '';
+  const btns = [`<button type="button" class="chip" data-act="recut">✂︎ ${isCutout(d) ? `Wytnij tło jeszcze raz (${IMG.BG_MODELS[nextQuality()].label.toLowerCase()})` : 'Wytnij tło'}</button>`];
+  if (d.original && isCutout(d)) btns.push(`<button type="button" class="chip" data-act="use-original">Użyj oryginału</button>`);
+  return `<div class="photo-tools">${btns.join('')}</div>`;
+}
+
+// Przy ponownym wycinaniu bierzemy model o stopień dokładniejszy niż w ustawieniach.
+function nextQuality() {
+  const keys = Object.keys(IMG.BG_MODELS);
+  const i = keys.indexOf(S.settings.bgQuality || 'good');
+  return keys[Math.min(keys.length - 1, Math.max(0, i) + 1)];
+}
+
+async function recut(d) {
+  const src = d.original || d.photo;
+  const quality = isCutout(d) ? nextQuality() : S.settings.bgQuality;
+  const view = FORM;
+  setSheet(processingHtml('Usuwam tło…'));
+  try {
+    const canvas = await IMG.removeBackground(await IMG.blobToCanvas(src), (msg, p) => { if (FORM === view) setSheet(processingHtml(msg, p)); }, quality);
+    if (FORM !== view) return;
+    if (!d.original) d.original = src;
+    d.photo = await IMG.canvasToBlob(canvas, 'image/webp', 0.9);
+    if (FORM.isNew && !d.aiTagged) d.colors = IMG.dominantColors(canvas).map(({ hex, name }) => ({ hex, name }));
+  } catch (e) {
+    console.warn(e);
+    toast('Nie udało się usunąć tła.');
+  }
+  if (FORM !== view) return;
+  if (FORM.previewUrl) { URL.revokeObjectURL(FORM.previewUrl); FORM.previewUrl = null; }
+  setSheet(formHtml());
 }
 
 function readForm() {
@@ -742,7 +786,11 @@ async function setLocation(loc) {
 // ---------------------------------------------------------------- kopia zapasowa
 async function exportData() {
   toast('Przygotowuję kopię…');
-  const items = await Promise.all(S.items.map(async (i) => ({ ...i, photo: i.photo ? await IMG.blobToDataUrl(i.photo) : null })));
+  const items = await Promise.all(S.items.map(async (i) => ({
+    ...i,
+    photo: i.photo ? await IMG.blobToDataUrl(i.photo) : null,
+    original: i.original ? await IMG.blobToDataUrl(i.original) : null,
+  })));
   const settings = { ...S.settings, apiKey: '' };
   const data = { app: 'szafa', version: 1, exportedAt: new Date().toISOString(), items, outfits: S.outfits, settings };
   const blob = new Blob([JSON.stringify(data)], { type: 'application/json' });
@@ -762,7 +810,11 @@ async function importData(file) {
     if (data.app !== 'szafa' || !Array.isArray(data.items)) throw new Error('To nie jest kopia tej aplikacji.');
     if (!confirm(`Zaimportować ${data.items.length} rzeczy i ${data.outfits?.length || 0} zestawów? Obecne dane zostaną zastąpione.`)) return;
     await db.clear('items'); await db.clear('outfits');
-    for (const i of data.items) await db.put('items', { ...i, photo: i.photo ? await IMG.dataUrlToBlob(i.photo) : null });
+    for (const i of data.items) {
+      const photo = i.photo ? await IMG.dataUrlToBlob(i.photo) : null;
+      const original = i.original ? await IMG.dataUrlToBlob(i.original) : null;
+      await db.put('items', { ...i, photo, original });
+    }
     for (const o of data.outfits || []) await db.put('outfits', o);
     const keepKey = S.settings.apiKey;
     S.settings = { ...DEFAULT_SETTINGS, ...(data.settings || {}), apiKey: keepKey };
@@ -881,6 +933,13 @@ const ACTIONS = {
     // kolejna rzecz do uzupełnienia
     if (!wasNew) { const next = S.items.find((i) => i.needsReview || !i.category); if (next) setTimeout(() => openItem(next.id), 350); }
   },
+  recut: () => { readForm(); recut(FORM.draft); },
+  'use-original': () => {
+    readForm();
+    FORM.draft.photo = FORM.draft.original;
+    if (FORM.previewUrl) { URL.revokeObjectURL(FORM.previewUrl); FORM.previewUrl = null; }
+    rerenderForm();
+  },
   'del-item': async (el) => {
     if (!confirm('Usunąć tę rzecz z szafy? Zestawy w historii zostaną, ale bez tej rzeczy.')) return;
     await db.del('items', el.dataset.id);
@@ -942,7 +1001,8 @@ function refreshAfterRating(o) {
 const CHANGES = {
   'ward-sort': (el) => { S.ward.sort = el.value; $('#grid').innerHTML = gridHtml(); },
   'temp-offset': async (el) => { S.settings.tempOffset = Number(el.value); await saveSettings(); resetGenerator({ keepLocks: true }); render(); },
-  'remove-bg': async (el) => { S.settings.removeBg = el.checked; await saveSettings(); },
+  'remove-bg': async (el) => { S.settings.removeBg = el.checked; await saveSettings(); render(); },
+  'bg-quality': async (el) => { S.settings.bgQuality = el.value; await saveSettings(); render(); },
   'form-cat': (el) => {
     readForm();
     FORM.draft.category = el.value;

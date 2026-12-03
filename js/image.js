@@ -29,11 +29,20 @@ export async function blobToCanvas(blob) {
 }
 
 let bgLib;
-export async function removeBackground(canvas, onProgress) {
+// Jakość wycinania: 'fast' = mały, skompresowany model (ok. 44 MB),
+// 'good' = ten sam model w pełnej precyzji fp16 (ok. 88 MB),
+// 'best' = pełny model fp32 (ok. 176 MB, najwolniejszy).
+export const BG_MODELS = {
+  fast: { model: 'isnet_quint8', label: 'Szybko', size: '44 MB' },
+  good: { model: 'isnet_fp16', label: 'Dokładnie', size: '88 MB' },
+  best: { model: 'isnet', label: 'Najdokładniej', size: '176 MB' },
+};
+
+export async function removeBackground(canvas, onProgress, quality = 'good') {
   if (!bgLib) bgLib = await import(BG_REMOVAL_URL);
   const input = await canvasToBlob(canvas, 'image/png');
   const out = await bgLib.removeBackground(input, {
-    model: 'isnet_quint8',
+    model: (BG_MODELS[quality] || BG_MODELS.good).model,
     output: { format: 'image/png' },
     progress: (key, current, total) => {
       if (onProgress && total) onProgress(key.startsWith('fetch') ? 'Pobieram model (tylko za pierwszym razem)…' : 'Usuwam tło…', current / total);
@@ -42,15 +51,38 @@ export async function removeBackground(canvas, onProgress) {
   return trimTransparent(cleanAlpha(await blobToCanvas(out)));
 }
 
-// Usuwa półprzezroczyste „okruchy” tła, które model czasem zostawia.
-function cleanAlpha(canvas, cut = 64) {
+// Sprząta maskę: zeruje prawie przezroczyste piksele i usuwa małe „wysepki”
+// tła, które model czasem zostawia, nie ruszając miękkich krawędzi ubrania.
+function cleanAlpha(canvas, floor = 24, minShare = 0.02) {
   const ctx = canvas.getContext('2d');
-  const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  const { width: w, height: h } = canvas;
+  const img = ctx.getImageData(0, 0, w, h);
   const d = img.data;
-  for (let i = 3; i < d.length; i += 4) {
-    const a = d[i];
-    d[i] = a < cut ? 0 : Math.min(255, Math.round(((a - cut) * 255) / (200 - cut)));
+  const n = w * h;
+  for (let i = 0; i < n; i++) if (d[i * 4 + 3] < floor) d[i * 4 + 3] = 0;
+  // spójne obszary (4-sąsiedztwo) widocznych pikseli
+  const label = new Int32Array(n);
+  const areas = [0];
+  const stack = new Int32Array(n);
+  for (let start = 0; start < n; start++) {
+    if (label[start] || !d[start * 4 + 3]) continue;
+    const id = areas.length;
+    let top = 0, area = 0;
+    stack[top++] = start; label[start] = id;
+    while (top) {
+      const p = stack[--top]; area++;
+      const x = p % w;
+      const nb = [x > 0 ? p - 1 : -1, x < w - 1 ? p + 1 : -1, p - w, p + w];
+      for (const q of nb) {
+        if (q < 0 || q >= n || label[q] || !d[q * 4 + 3]) continue;
+        label[q] = id; stack[top++] = q;
+      }
+    }
+    areas.push(area);
   }
+  const biggest = areas.reduce((m, a) => (a > m ? a : m), 0);
+  const keep = areas.map((a) => a >= biggest * minShare);
+  for (let i = 0; i < n; i++) if (label[i] && !keep[label[i]]) d[i * 4 + 3] = 0;
   ctx.putImageData(img, 0, 0);
   return canvas;
 }
